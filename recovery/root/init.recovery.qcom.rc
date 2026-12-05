@@ -1,0 +1,49 @@
+# ВАЖНО: имена сервисов boot-hal-1-2 / health-hal-2-1 проверьте в базе twrp-16.0:
+#   grep -rn "service boot-hal\|service health-hal" bootable/recovery system/
+
+on early-init
+    write /sys/fs/selinux/enforce 0
+
+on early-fs
+    write /proc/sys/walt/sched_lib_name "recovery,magiskboot,Updater,updater,update_engine_sideload"
+    write /proc/sys/walt/sched_lib_mask_force 255
+
+on fs
+    wait /dev/block/platform/soc/${ro.boot.bootdevice}
+    symlink /dev/block/platform/soc/${ro.boot.bootdevice} /dev/block/bootdevice
+    write /proc/sys/kernel/firmware_config/force_sysfs_fallback 1
+    chmod 0664 /dev/ion
+    chown system system /dev/ion
+    install_keyring
+
+    mkdir /mnt/vendor 0755 root root
+    mkdir /mnt/vendor/persist 0771 root system
+    wait /dev/block/bootdevice/by-name/persist 5
+    mount ext4 /dev/block/bootdevice/by-name/persist /mnt/vendor/persist noatime nosuid nodev
+    symlink /mnt/vendor/persist /persist
+    # [S2] точка монтирования для trusted-приложений из modem-образа
+    mkdir /vendor/firmware_mnt 0755 root root
+    # [S2] /twrplib: приватный вид рамдиска, который рекавери не перекроет
+    exec u:r:recovery:s0 root root -- /system/bin/sh /system/bin/ziyi-stage.sh
+
+on init
+    write /sys/class/backlight/panel0-backlight/brightness 204
+	start vendor.boot-qti
+
+on boot
+    setprop sys.usb.config adb
+
+on property:twrp.modules.loaded=true
+    mkdir /firmware
+    mount vfat /dev/block/bootdevice/by-name/modem${ro.boot.slot_suffix} /firmware ro
+    # ADSP нужен для PMIC / зарядки
+    wait /sys/kernel/boot_adsp/boot
+    write /sys/kernel/boot_adsp/boot 1
+    wait /sys/class/power_supply/battery
+	start vendor.health-recovery
+
+# USB-настройка (в т.ч. ro.boot.usbcontroller и configfs) — только в init.recovery.usb.rc,
+# раньше этот блок дублировался и выполнялся дважды.
+
+on property:twrp.modules.loaded=true && property:twrp.storage.ready=1
+    start ziyi.setup

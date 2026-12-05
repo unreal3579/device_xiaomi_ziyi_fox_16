@@ -1,0 +1,364 @@
+name: OrangeFox Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      DEVICE_TREE_URL:
+        description: 'URL дерева устройства (пусто = этот репозиторий)'
+        required: false
+        default: ''
+      DEVICE_TREE_BRANCH:
+        description: 'Ветка дерева устройства (пусто = ветка запуска)'
+        required: false
+        default: ''
+      DEVICE_PATH:
+        description: 'DEVICE_PATH'
+        required: true
+        default: 'device/xiaomi/ziyi'
+      DEVICE_NAME:
+        description: 'DEVICE_NAME'
+        required: true
+        default: 'ziyi'
+      MAKEFILE_NAME:
+        description: 'MAKEFILE_NAME'
+        required: true
+        default: 'twrp_ziyi'
+      BUILD_TARGET:
+        description: 'BUILD_TARGET'
+        required: true
+        default: 'recovery'
+        type: choice
+        options:
+        - 'recovery'
+      EXTRA_REPOS:
+        description: 'Доп. репозитории: "путь URL ветка;путь URL ветка" (напр. hardware/qcom-caf/bootctrl https://github.com/LineageOS/android_hardware_qcom_bootctrl <ветка>)'
+        required: false
+        default: ''
+      BUILD_JOBS:
+        description: 'Число параллельных задач при сборке (-jN). Начните с 2, поднимайте при запасе памяти'
+        required: false
+        default: '2'
+      CHECK_TARGETS:
+        description: 'Модули для быстрой проверки компиляции (через пробел) перед полной сборкой'
+        required: false
+        default: 'android.hardware.boot-service.qti.recovery android.hardware.health-service.qti_recovery'
+      CHECK_ONLY:
+        description: 'Только быстрая проверка (CHECK_TARGETS), без полной сборки и релиза'
+        required: false
+        type: boolean
+        default: false
+      
+jobs:
+  build:
+    if: github.event.repository.owner.id == github.event.sender.id
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+    - name: Display Run Parameters
+      run: |
+        echo "::group::User Environment Variables"
+        echo "Manifest: https://gitlab.com/OrangeFox/Manifest.git (fox_16.0)"
+        echo "Device Tree URL: ${{ github.event.inputs.DEVICE_TREE_URL }}"
+        echo "Device Tree Branch: ${{ github.event.inputs.DEVICE_TREE_BRANCH }}"
+        echo "Device Path: ${{ github.event.inputs.DEVICE_PATH }}"
+        echo "Device Name: ${{ github.event.inputs.DEVICE_NAME }}"
+        echo "Makefile Name: ${{ github.event.inputs.MAKEFILE_NAME }}"
+        echo "Build Target: ${{ github.event.inputs.BUILD_TARGET }}.img"
+        echo "::endgroup::"
+
+    # You might want to Checkout your repo first, but not mandatory
+    - name: Check Out
+      uses: actions/checkout@v7
+
+    # Cleanup The Actions Workspace Using Custom Composite Run Actions
+    - name: Cleanup
+      uses: rokibhasansagar/slimhub_actions@main
+      # That's it! Now use your normal steps
+
+    - name: Prepare the environment
+      run: |
+        sudo apt update && sudo apt upgrade -y
+        DEBIAN_FRONTEND=noninteractive sudo apt install -yq \
+            linux-modules-$(uname -r) \
+            gperf gcc-multilib gcc-10-multilib g++-multilib g++-10-multilib \
+            libc6-dev lib32ncurses-dev x11proto-core-dev libx11-dev tree lib32z-dev libgl1-mesa-dev libxml2-utils \
+            xsltproc bc ccache lib32readline-dev lib32z1-dev liblz4-tool libncurses-dev libsdl1.2-dev \
+            build-essential libgtk-3-dev libglu1-mesa-dev freeglut3-dev git libxml2 lzop pngcrush schedtool squashfs-tools \
+            imagemagick libbz2-dev lzma ncftp qemu-user-static libstdc++-10-dev libncurses6 python3 tar
+
+    - name: Install OpenJDK
+      uses: actions/setup-java@v6
+      with:
+        distribution: 'zulu'
+        java-version: '11'
+
+    - name: Install repo
+      run: |
+        mkdir ~/bin
+        curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+        chmod a+x ~/bin/repo
+        sudo ln -sf ~/bin/repo /usr/bin/repo
+
+    - name: Initialize repo
+      run: |
+        mkdir workspace
+        cd workspace
+        echo "workspace-folder=$(pwd)" >> $GITHUB_OUTPUT
+        git config --global user.name "unreal3579"
+        git config --global user.email "unreal3579@bk.ru"
+        repo init --depth=1 -u https://gitlab.com/OrangeFox/Manifest.git -b fox_16.0
+        # Как в ci-sync.sh у piano (fox_16.0, октябрь 2026): libvpx/libwebm указывают на несуществующие
+        # репозитории GitLab (рекавери их не использует), а foxcli master требует libfox_protocol_types,
+        # которого пока нет ни в одном проекте fox_16.0: остаёмся на последнем коммите до этого.
+        mkdir -p .repo/local_manifests
+        cat > .repo/local_manifests/ci-fox.xml <<'XML'
+        <manifest>
+          <remove-project path="external/libvpx" />
+          <remove-project path="external/libwebm" />
+          <extend-project name="external/foxcli" revision="288f5579550ebd0d5e6325c1844a65bd3fb42d8c" />
+        </manifest>
+        XML
+      id: pwd
+
+    - name: Clone device tree
+      run: |
+        url="${{ github.event.inputs.DEVICE_TREE_URL }}"
+        [ -z "$url" ] && url="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
+        br="${{ github.event.inputs.DEVICE_TREE_BRANCH }}"
+        [ -z "$br" ] && br="${{ github.ref_name }}"
+        git clone "$url" -b "$br" ./${{ github.event.inputs.DEVICE_PATH }}
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    # Быстрая проверка за пару минут: синхронизируем только build/make и ищем
+    # отсутствующие inherit-product, пока не началась полная синхронизация.
+    - name: Early preflight
+      run: |
+        repo sync -c --no-tags -j$(nproc --all) build/make
+        if [ -f ${{ github.event.inputs.DEVICE_PATH }}/tools/preflight.sh ]; then
+          DEVICE_PATH=${{ github.event.inputs.DEVICE_PATH }} bash ${{ github.event.inputs.DEVICE_PATH }}/tools/preflight.sh --early
+        else
+          echo "tools/preflight.sh нет в дереве — проверка пропущена"
+        fi
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    - name: Repo Sync
+      run: |
+        repo sync -j$(nproc --all) --no-tags --current-branch
+      working-directory: workspace
+
+    # Патчи исходников OrangeFox из дерева устройства (patches/<путь проекта>/*.patch)
+    - name: Apply recovery patches
+      run: |
+        if [ -f ${{ github.event.inputs.DEVICE_PATH }}/tools/apply-patches.sh ]; then
+          bash ${{ github.event.inputs.DEVICE_PATH }}/tools/apply-patches.sh
+        else
+          echo "tools/apply-patches.sh нет в дереве — патчи не применяются"
+        fi
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    # Репозитории вне манифеста (bootctrl, gpt-utils и т.п.): "путь URL [ветка]", разделитель между записями ";"
+    - name: Clone extra repos
+      if: github.event.inputs.EXTRA_REPOS != ''
+      run: |
+        echo "${{ github.event.inputs.EXTRA_REPOS }}" | tr ';' '\n' | while read -r path url branch; do
+          [ -z "$path" ] && continue
+          echo "== $path <- $url ${branch:-(ветка по умолчанию)}"
+          rm -rf "$path"
+          git clone --depth=1 ${branch:+-b "$branch"} "$url" "$path"
+          git -C "$path" log -1 --format='   %h %ad %s' --date=short
+        done
+        echo "== где определены defaults, нужные device/.../bootctrl/Android.bp =="
+        for d in bootctrl_hal_defaults 'android.hardware.boot@1.2-impl-qti_defaults'; do
+          echo "-- $d"; grep -rn "name: \"$d\"" --include=Android.bp hardware 2>/dev/null | head -3 || true
+        done
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    # Диагностика: как TWRP генерирует kernel-заголовки (ошибка "make: *** kernel/<вендор>/<устройство>: No such file")
+    - name: Show kernel headers generator (diagnostics)
+      run: |
+        echo "== generated_kernel_includes / device_kernel_headers в vendor/twrp =="
+        grep -rn -E "generated_kernel_includes|device_kernel_headers" vendor/twrp --include=*.bp --include=*.go --include=*.mk 2>/dev/null | head -20 || true
+        echo "== TARGET_KERNEL_SOURCE в vendor/twrp =="
+        grep -rn "TARGET_KERNEL_SOURCE" vendor/twrp 2>/dev/null | head -20 || true
+        echo "== кто в hardware/ использует device_kernel_headers =="
+        grep -rn "device_kernel_headers" hardware 2>/dev/null | head -20 || true
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    # Поймать «namespace ... does not exist» за минуты, а не после анализа
+    - name: Check soong_namespace imports
+      run: |
+        D=${{ github.event.inputs.DEVICE_PATH }}
+        echo "== что есть в hardware/ после синхронизации =="
+        ls -d hardware/*/ hardware/qcom*/*/ 2>/dev/null | head -60 || true
+        miss=0
+        for bp in $(find "$D" -name Android.bp); do
+          awk '/soong_namespace/{f=1} f{print} f&&/^}/{exit}' "$bp" | grep -oE '"[A-Za-z0-9_./-]+/[A-Za-z0-9_./-]+"' | tr -d '"' | sort -u |
+          while read -r n; do
+            if [ -d "$n" ]; then echo "ok      $n  (из $bp)"; else echo "НЕТ     $n  (из $bp)"; fi
+          done
+        done | tee /tmp/ns.txt
+        ! grep -q "^НЕТ" /tmp/ns.txt || { echo "Добавьте недостающие репозитории через EXTRA_REPOS"; exit 1; }
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    - name: Preflight
+      run: |
+        if [ -f ${{ github.event.inputs.DEVICE_PATH }}/tools/preflight.sh ]; then
+          DEVICE_PATH=${{ github.event.inputs.DEVICE_PATH }} bash ${{ github.event.inputs.DEVICE_PATH }}/tools/preflight.sh
+        fi
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    - name: Set Swap Space
+      uses: pierotofy/set-swap-space@master
+      with:
+        swap-size-gb: 12
+
+    # zram: сжатый своп в RAM (по образцу workflow piano: "Soong's analysis needs more
+    # memory than the runner has"). Если модуля zram на раннере нет — шаг просто пропускается.
+    - name: Set up zram
+      run: |
+        if ! sudo modprobe zram; then
+          sudo apt-get update
+          sudo apt-get install -y linux-modules-extra-$(uname -r) && sudo modprobe zram ||
+            { echo "no zram on this runner"; exit 0; }
+        fi
+        size=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) * 9 / 10 ))K
+        dev=$(sudo zramctl --find --size $size --algorithm zstd)
+        sudo mkswap $dev
+        sudo swapon -p 1000 $dev
+        swapon --show
+        free -h
+
+    - name: Tree stats (диагностика раздувания памяти в Soong)
+      run: |
+        D=${{ github.event.inputs.DEVICE_PATH }}
+        df -h . | tail -1
+        echo "== размер дерева устройства =="; du -sh $D; find $D -type f | wc -l
+        echo "== симлинки в дереве устройства =="; find $D -type l | head -20
+        echo "== Android.bp / Android.mk в дереве устройства =="; find $D \( -name Android.bp -o -name Android.mk \)
+        echo "== всего Android.bp в исходниках (без out/.repo) =="
+        find . -path ./out -prune -o -path ./.repo -prune -o -name Android.bp -print | wc -l
+        echo "== крупнейшие каталоги верхнего уровня =="; du -sh */ 2>/dev/null | sort -rh | head -8
+        echo "== Android.bp по каталогам верхнего уровня =="
+        find . -path ./out -prune -o -path ./.repo -prune -o -name Android.bp -print | cut -d/ -f2 | sort | uniq -c | sort -rn | head -10
+        echo "== Android.bp в prebuilts/clang и prebuilts/rust =="
+        find prebuilts/clang prebuilts/rust -name Android.bp 2>/dev/null | wc -l
+        echo "== версии clang / rust =="
+        ls prebuilts/clang/host/linux-x86 | head -50; ls prebuilts/rust/linux-x86 2>/dev/null | head -20
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    # Как tools/ci-sync.sh в piano: оставить одну версию clang и rust. У piano причина — диск,
+    # но побочный эффект — Soong анализирует меньше модулей. Если версии не найдены, ничего не удаляется.
+    - name: Trim toolchain prebuilts
+      run: |
+        set -euo pipefail
+        clang=$(sed -n 's/.*ClangDefaultVersion *= *"\(clang-r[0-9a-z]*\)".*/\1/p' build/soong/cc/config/global.go)
+        bindgen=$(sed -n 's/.*bindgenClangVersion *= *"\(clang-r[0-9a-z]*\)".*/\1/p' build/soong/rust/bindgen.go)
+        rust=$(sed -n 's/.*RustDefaultVersion *= *"\([0-9.]*\)".*/\1/p' build/soong/rust/config/global.go)
+        echo "clang=$clang bindgen=$bindgen rust=$rust"
+        [ -n "$clang" ] && [ -n "$rust" ] || { echo "версии не найдены — ничего не удаляю"; exit 1; }
+        [ -d "prebuilts/clang/host/linux-x86/$clang" ] && [ -d "prebuilts/rust/linux-x86/$rust" ] \
+          || { echo "каталог нужной версии отсутствует — ничего не удаляю"; exit 1; }
+        (cd prebuilts/clang/host/linux-x86 && for d in */; do d=${d%/}; case "$d" in "$clang"|"$bindgen"|clang-stable|soong) ;; *) rm -rf "$d" ;; esac; done)
+        (cd prebuilts/rust && for d in */; do d=${d%/}; case "$d" in linux-x86|bootstrap|soong) ;; *) rm -rf "$d" ;; esac; done)
+        (cd prebuilts/rust/linux-x86 && for d in */; do d=${d%/}; [ "$d" = "$rust" ] || rm -rf "$d"; done)
+        echo "== после обрезки =="
+        find prebuilts/clang prebuilts/rust -name Android.bp | wc -l
+        du -sh prebuilts/clang prebuilts/rust
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    - name: Show bootable/recovery state
+      run: |
+        git -C bootable/recovery log -1 --format='HEAD: %h %ad %s' --date=short || true
+        git -C bootable/recovery rev-parse HEAD 2>/dev/null | sed 's/^/FULL SHA: /' || true
+        echo "== foxcli =="; git -C external/foxcli log -1 --format='%h %ad %s' --date=short || true
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    - name: Lunch and analysis (m nothing)
+      timeout-minutes: 45
+      run: |
+        # Монитор памяти: раз в минуту пишет RAM/swap и топ процессов (видно, душит ли swap)
+        ( while true; do date +%T; free -m | sed -n 2,3p; ps -eo rss,comm --sort=-rss | head -4; pid=$(pgrep -n soong_build || true); [ -n "$pid" ] && { echo -n "soong_build env: "; tr '\0' '\n' < /proc/$pid/environ 2>/dev/null | grep -E '^(GOGC|GOMEMLIMIT)=' | tr '\n' ' '; echo; }; sleep 60; done ) &
+        source build/envsetup.sh
+        export ALLOW_MISSING_DEPENDENCIES=true
+        # как в piano: ранний сбор мусора в Go-анализе Soong
+        export GOGC=50 GOMEMLIMIT=10GiB
+        lunch ${{ github.event.inputs.MAKEFILE_NAME }}-bp2a-eng
+        m nothing
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    # Быстрая проверка модулей из дерева устройства (bootctrl, gpt-utils): минуты вместо часов
+    - name: Compile check (device modules)
+      if: github.event.inputs.CHECK_TARGETS != ''
+      run: |
+        source build/envsetup.sh
+        export ALLOW_MISSING_DEPENDENCIES=true
+        export GOGC=50 GOMEMLIMIT=10GiB
+        lunch ${{ github.event.inputs.MAKEFILE_NAME }}-bp2a-eng
+        m ${{ github.event.inputs.CHECK_TARGETS }}
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    - name: Build depmod (host tool)
+      run: |
+        source build/envsetup.sh
+        export ALLOW_MISSING_DEPENDENCIES=true
+        export GOGC=50 GOMEMLIMIT=10GiB
+        lunch ${{ github.event.inputs.MAKEFILE_NAME }}-bp2a-eng
+        echo "== где определён модуль depmod =="
+        grep -rn 'name: "depmod"' --include=Android.bp external build system 2>/dev/null | head || true
+        echo "== правило 'calling depmod' =="
+        grep -rn "calling depmod" bootable/recovery build/make 2>/dev/null | head || true
+        ls external/kmod 2>/dev/null | head || echo "external/kmod нет"
+        m depmod || echo "модуль depmod не собрался"
+        if [ ! -x out/host/linux-x86/bin/depmod ]; then
+          echo "depmod отсутствует — ставлю заглушку (в рамдиске нет prebuilt-модулей, нечего индексировать)"
+          mkdir -p out/host/linux-x86/bin
+          printf '#!/bin/sh\nexit 0\n' > out/host/linux-x86/bin/depmod
+          chmod +x out/host/linux-x86/bin/depmod
+        fi
+        ls -l out/host/linux-x86/bin/depmod
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    - name: Building recovery
+      if: ${{ github.event.inputs.CHECK_ONLY != 'true' }}
+      run: |
+        source build/envsetup.sh
+        export ALLOW_MISSING_DEPENDENCIES=true
+        export GOGC=50 GOMEMLIMIT=10GiB
+        # -k 0: не останавливаться на первой ошибке, собрать все ошибки за один прогон
+        export NINJA_ARGS="-k 0"
+        echo "== раннер =="; lscpu | grep -E "Model name|^CPU\(s\)"; uname -r; nproc; free -m | sed -n 1,3p
+        # Монитор памяти раз в 5 минут (видно пик при -jN и работу zram/swap)
+        ( while true; do date +%T; free -m | sed -n 2,3p; sleep 300; done ) &
+        SECONDS=0
+        lunch ${{ github.event.inputs.MAKEFILE_NAME }}-bp2a-eng
+        # -jN из параметра BUILD_JOBS (было -j1 как у piano: экономит память)
+        mka adbd ${{ github.event.inputs.BUILD_TARGET }}image -j${{ github.event.inputs.BUILD_JOBS }}
+        echo "Сборка заняла $((SECONDS/60)) мин при -j${{ github.event.inputs.BUILD_JOBS }}"
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    - name: Upload logs on failure
+      if: failure() || cancelled()
+      uses: actions/upload-artifact@v4
+      with:
+        name: build-logs-${{ github.run_id }}
+        path: |
+          workspace/out/error.log
+          workspace/out/verbose.log.gz
+        if-no-files-found: ignore
+
+    - name: Upload to Release
+      if: ${{ github.event.inputs.CHECK_ONLY != 'true' }}
+      uses: softprops/action-gh-release@v3
+      with:
+        files: | 
+          workspace/out/target/product/${{ github.event.inputs.DEVICE_NAME }}/*.img
+          workspace/out/target/product/${{ github.event.inputs.DEVICE_NAME }}/*.zip
+        name: ${{ github.event.inputs.DEVICE_NAME }}-${{ github.run_id }}
+        tag_name: ${{ github.run_id }}
+        body: |
+          Manifest: OrangeFox fox_16.0
+          Device: ${{ github.event.inputs.DEVICE_NAME }}
+          Target: ${{ github.event.inputs.BUILD_TARGET }}.img
+      env:
+        GITHUB_TOKEN: ${{ secrets.ZIYI }}
