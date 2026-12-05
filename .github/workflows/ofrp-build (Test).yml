@@ -31,9 +31,9 @@ on:
         options:
         - 'recovery'
       EXTRA_REPOS:
-        description: 'Доп. репозитории: "путь URL ветка;путь URL ветка" (напр. hardware/qcom-caf/bootctrl https://github.com/LineageOS/android_hardware_qcom_bootctrl <ветка>)'
+        description: 'Доп. репозитории: "путь URL ветка;путь URL ветка" (по умолчанию bootctrl и healthd-ext для taro/ziyi)'
         required: false
-        default: ''
+        default: 'hardware/qcom-caf/bootctrl https://github.com/LineageOS/android_hardware_qcom_bootctrl lineage-23.0-caf;vendor/qcom/opensource/healthd-ext https://github.com/LineageOS/android_vendor_qcom_opensource_healthd-ext lineage-23.0'
       BUILD_JOBS:
         description: 'Число параллельных задач при сборке (-jN). Начните с 2, поднимайте при запасе памяти'
         required: false
@@ -54,6 +54,10 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    env:
+      # Нужен и Soong/OrangeFox, и build/envsetup.sh: иначе reference-дерево
+      # device/xiaomi/mondrian/vendorsetup.sh падает под `bash -e` при source.
+      FOX_BUILD_DEVICE: ${{ github.event.inputs.DEVICE_NAME }}
     steps:
     - name: Display Run Parameters
       run: |
@@ -65,6 +69,8 @@ jobs:
         echo "Device Name: ${{ github.event.inputs.DEVICE_NAME }}"
         echo "Makefile Name: ${{ github.event.inputs.MAKEFILE_NAME }}"
         echo "Build Target: ${{ github.event.inputs.BUILD_TARGET }}.img"
+        echo "Extra repos: ${{ github.event.inputs.EXTRA_REPOS }}"
+        echo "FOX_BUILD_DEVICE: ${{ github.event.inputs.DEVICE_NAME }}"
         echo "::endgroup::"
 
     # You might want to Checkout your repo first, but not mandatory
@@ -100,13 +106,14 @@ jobs:
         chmod a+x ~/bin/repo
         sudo ln -sf ~/bin/repo /usr/bin/repo
 
-    - name: Sync OrangeFox sources and minimal manifest
+    # Для fox_16.0 orangefox_sync.sh синкает полный OrangeFox-манифест,
+    # а не minimal (в отличие от 12.1/14.1).
+    - name: Sync OrangeFox sources (fox_16.0)
       run: |
-        cd ${{ steps.pwd.outputs.workspace-folder }}
         git clone https://gitlab.com/OrangeFox/sync.git
         cd sync
-        ./orangefox_sync.sh --branch 16.0 --path ${{ steps.pwd.outputs.workspace-folder }}/fox_16.0
-      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+        ./orangefox_sync.sh --branch 16.0 --path "${{ github.workspace }}/fox_16.0"
+      working-directory: ${{ github.workspace }}
 
     - name: Clone device tree
       run: |
@@ -114,9 +121,11 @@ jobs:
         [ -z "$url" ] && url="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
         br="${{ github.event.inputs.DEVICE_TREE_BRANCH }}"
         [ -z "$br" ] && br="${{ github.ref_name }}"
-        cd ${{ steps.pwd.outputs.workspace-folder }}/fox_16.0
+        # reference-деревья Mondrian/sm84xx не нужны для ziyi; убираем, чтобы
+        # не тратить место и не сорсить чужой vendorsetup.sh
+        rm -rf device/xiaomi/mondrian device/xiaomi/sm84xx-common
         git clone "$url" -b "$br" ./${{ github.event.inputs.DEVICE_PATH }}
-      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+      working-directory: ${{ github.workspace }}/fox_16.0
 
     # Патчи исходников OrangeFox из дерева устройства (patches/<путь проекта>/*.patch)
     - name: Apply recovery patches
@@ -126,7 +135,7 @@ jobs:
         else
           echo "tools/apply-patches.sh нет в дереве — патчи не применяются"
         fi
-      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+      working-directory: ${{ github.workspace }}/fox_16.0
 
     # Репозитории вне манифеста (bootctrl, gpt-utils и т.п.): "путь URL [ветка]", разделитель между записями ";"
     - name: Clone extra repos
@@ -143,7 +152,48 @@ jobs:
         for d in bootctrl_hal_defaults 'android.hardware.boot@1.2-impl-qti_defaults'; do
           echo "-- $d"; grep -rn "name: \"$d\"" --include=Android.bp hardware 2>/dev/null | head -3 || true
         done
-      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+      working-directory: ${{ github.workspace }}/fox_16.0
+
+    # Soong-модуль generated_kernel_headers (vendor/twrp/build/soong/Android.bp)
+    # вызывает `make -C $(TARGET_KERNEL_SOURCE) headers_install`. У ziyi ядро
+    # prebuilt, но TARGET_KERNEL_SOURCE по умолчанию = kernel/xiaomi/ziyi, поэтому
+    # каталога нет и generator падает: "make: *** kernel/xiaomi/ziyi: No such file".
+    # libgptutils.qti (bootctrl) явно зависит от generated_kernel_headers, поэтому
+    # заглушка нужна даже несмотря на TARGET_PREBUILT_KERNEL.
+    - name: Stub kernel headers for Soong
+      run: |
+        KDIR=kernel/xiaomi/ziyi
+        # Не трогаем настоящее ядро, если оно когда-нибудь появится в дереве.
+        if [ -f "$KDIR/Makefile" ] && ! grep -q 'ziyi kernel header stub' "$KDIR/Makefile"; then
+          echo "real kernel source найден в $KDIR — заглушку не ставим"
+          exit 0
+        fi
+        mkdir -p "$KDIR/arch/arm64/configs/vendor" \
+                 "$KDIR/arch/arm64/include" \
+                 "$KDIR/include" \
+                 "$KDIR/techpack/audio/include"
+        touch "$KDIR/arch/arm64/configs/vendor/taro-qgki_defconfig"
+        {
+          echo '# ziyi kernel header stub (generated by CI)'
+          echo 'headers_install:'
+          printf '\t@if [ -n "$(INSTALL_HDR_PATH)" ]; then mkdir -p "$(INSTALL_HDR_PATH)/include"; fi\n'
+          printf '\t@if [ -n "$(O)" ]; then mkdir -p "$(O)/usr/include"; fi\n'
+          echo
+          echo '%defconfig:'
+          printf '\t@if [ -n "$(O)" ]; then mkdir -p "$(O)" && touch "$(O)/.config"; fi\n'
+          echo
+          echo 'savedefconfig:'
+          printf '\t@if [ -n "$(O)" ]; then mkdir -p "$(O)" && touch "$(O)/defconfig"; fi\n'
+        } > "$KDIR/Makefile"
+        echo "== $KDIR/Makefile =="
+        cat -A "$KDIR/Makefile"
+        # Проверяем ровно то, что будет делать Soong.
+        tmp=$(mktemp -d)
+        make -s -C "$KDIR" O="$tmp" headers_install
+        test -d "$tmp/usr/include"
+        rm -rf "$tmp"
+        echo "stub kernel headers OK"
+      working-directory: ${{ github.workspace }}/fox_16.0
 
     # Диагностика: как TWRP генерирует kernel-заголовки (ошибка "make: *** kernel/<вендор>/<устройство>: No such file")
     - name: Show kernel headers generator (diagnostics)
@@ -154,7 +204,7 @@ jobs:
         grep -rn "TARGET_KERNEL_SOURCE" vendor/twrp 2>/dev/null | head -20 || true
         echo "== кто в hardware/ использует device_kernel_headers =="
         grep -rn "device_kernel_headers" hardware 2>/dev/null | head -20 || true
-      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+      working-directory: ${{ github.workspace }}/fox_16.0
 
     # Поймать «namespace ... does not exist» за минуты, а не после анализа
     - name: Check soong_namespace imports
@@ -170,14 +220,14 @@ jobs:
           done
         done | tee /tmp/ns.txt
         ! grep -q "^НЕТ" /tmp/ns.txt || { echo "Добавьте недостающие репозитории через EXTRA_REPOS"; exit 1; }
-      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+      working-directory: ${{ github.workspace }}/fox_16.0
 
     - name: Preflight
       run: |
         if [ -f ${{ github.event.inputs.DEVICE_PATH }}/tools/preflight.sh ]; then
           DEVICE_PATH=${{ github.event.inputs.DEVICE_PATH }} bash ${{ github.event.inputs.DEVICE_PATH }}/tools/preflight.sh
         fi
-      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+      working-directory: ${{ github.workspace }}/fox_16.0
 
     - name: Set Swap Space
       uses: pierotofy/set-swap-space@master
@@ -216,7 +266,7 @@ jobs:
         find prebuilts/clang prebuilts/rust -name Android.bp 2>/dev/null | wc -l
         echo "== версии clang / rust =="
         ls prebuilts/clang/host/linux-x86 | head -50; ls prebuilts/rust/linux-x86 2>/dev/null | head -20
-      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+      working-directory: ${{ github.workspace }}/fox_16.0
 
     # Как tools/ci-sync.sh в piano: оставить одну версию clang и rust. У piano причина — диск,
     # но побочный эффект — Soong анализирует меньше модулей. Если версии не найдены, ничего не удаляется.
@@ -236,45 +286,57 @@ jobs:
         echo "== после обрезки =="
         find prebuilts/clang prebuilts/rust -name Android.bp | wc -l
         du -sh prebuilts/clang prebuilts/rust
-      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+      working-directory: ${{ github.workspace }}/fox_16.0
 
     - name: Show bootable/recovery state
       run: |
         git -C bootable/recovery log -1 --format='HEAD: %h %ad %s' --date=short || true
         git -C bootable/recovery rev-parse HEAD 2>/dev/null | sed 's/^/FULL SHA: /' || true
         echo "== foxcli =="; git -C external/foxcli log -1 --format='%h %ad %s' --date=short || true
-      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+      working-directory: ${{ github.workspace }}/fox_16.0
 
     - name: Lunch and analysis (m nothing)
       timeout-minutes: 45
       run: |
         # Монитор памяти: раз в минуту пишет RAM/swap и топ процессов (видно, душит ли swap)
         ( while true; do date +%T; free -m | sed -n 2,3p; ps -eo rss,comm --sort=-rss | head -4; pid=$(pgrep -n soong_build || true); [ -n "$pid" ] && { echo -n "soong_build env: "; tr '\0' '\n' < /proc/$pid/environ 2>/dev/null | grep -E '^(GOGC|GOMEMLIMIT)=' | tr '\n' ' '; echo; }; sleep 60; done ) &
-        cd ${{ steps.pwd.outputs.workspace-folder }}/fox_16.0
+        # рабочая директория уже ${{ github.workspace }}/fox_16.0
+        # envsetup.sh sources все vendorsetup.sh; под bash -e чужой кривой
+        # vendorsetup может уронить весь source. Не даём -e прервать его.
+        set +e
         source build/envsetup.sh
+        set -e
         export ALLOW_MISSING_DEPENDENCIES=true
         # как в piano: ранний сбор мусора в Go-анализе Soong
         export GOGC=50 GOMEMLIMIT=10GiB
         lunch ${{ github.event.inputs.MAKEFILE_NAME }}-bp2a-eng
         m nothing
-      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+      working-directory: ${{ github.workspace }}/fox_16.0
 
     # Быстрая проверка модулей из дерева устройства (bootctrl, gpt-utils): минуты вместо часов
     - name: Compile check (device modules)
       if: github.event.inputs.CHECK_TARGETS != ''
       run: |
-        cd ${{ steps.pwd.outputs.workspace-folder }}/fox_16.0
+        # рабочая директория уже ${{ github.workspace }}/fox_16.0
+        # envsetup.sh sources все vendorsetup.sh; под bash -e чужой кривой
+        # vendorsetup может уронить весь source. Не даём -e прервать его.
+        set +e
         source build/envsetup.sh
+        set -e
         export ALLOW_MISSING_DEPENDENCIES=true
         export GOGC=50 GOMEMLIMIT=10GiB
         lunch ${{ github.event.inputs.MAKEFILE_NAME }}-bp2a-eng
         m ${{ github.event.inputs.CHECK_TARGETS }}
-      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+      working-directory: ${{ github.workspace }}/fox_16.0
 
     - name: Build depmod (host tool)
       run: |
-        cd ${{ steps.pwd.outputs.workspace-folder }}/fox_16.0
+        # рабочая директория уже ${{ github.workspace }}/fox_16.0
+        # envsetup.sh sources все vendorsetup.sh; под bash -e чужой кривой
+        # vendorsetup может уронить весь source. Не даём -e прервать его.
+        set +e
         source build/envsetup.sh
+        set -e
         export ALLOW_MISSING_DEPENDENCIES=true
         export GOGC=50 GOMEMLIMIT=10GiB
         lunch ${{ github.event.inputs.MAKEFILE_NAME }}-bp2a-eng
@@ -291,13 +353,17 @@ jobs:
           chmod +x out/host/linux-x86/bin/depmod
         fi
         ls -l out/host/linux-x86/bin/depmod
-      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+      working-directory: ${{ github.workspace }}/fox_16.0
 
     - name: Building recovery
       if: ${{ github.event.inputs.CHECK_ONLY != 'true' }}
       run: |
-        cd ${{ steps.pwd.outputs.workspace-folder }}/fox_16.0
+        # рабочая директория уже ${{ github.workspace }}/fox_16.0
+        # envsetup.sh sources все vendorsetup.sh; под bash -e чужой кривой
+        # vendorsetup может уронить весь source. Не даём -e прервать его.
+        set +e
         source build/envsetup.sh
+        set -e
         export ALLOW_MISSING_DEPENDENCIES=true
         export GOGC=50 GOMEMLIMIT=10GiB
         # -k 0: не останавливаться на первой ошибке, собрать все ошибки за один прогон
@@ -310,7 +376,7 @@ jobs:
         # -jN из параметра BUILD_JOBS (было -j1 как у piano: экономит память)
         mka adbd ${{ github.event.inputs.BUILD_TARGET }}image -j${{ github.event.inputs.BUILD_JOBS }}
         echo "Сборка заняла $((SECONDS/60)) мин при -j${{ github.event.inputs.BUILD_JOBS }}"
-      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+      working-directory: ${{ github.workspace }}/fox_16.0
 
     - name: Upload logs on failure
       if: failure() || cancelled()
@@ -318,8 +384,8 @@ jobs:
       with:
         name: build-logs-${{ github.run_id }}
         path: |
-          workspace/out/error.log
-          workspace/out/verbose.log.gz
+          fox_16.0/out/error.log
+          fox_16.0/out/verbose.log.gz
         if-no-files-found: ignore
 
     - name: Upload to Release
@@ -327,8 +393,8 @@ jobs:
       uses: softprops/action-gh-release@v3
       with:
         files: | 
-          workspace/out/target/product/${{ github.event.inputs.DEVICE_NAME }}/*.img
-          workspace/out/target/product/${{ github.event.inputs.DEVICE_NAME }}/*.zip
+          fox_16.0/out/target/product/${{ github.event.inputs.DEVICE_NAME }}/*.img
+          fox_16.0/out/target/product/${{ github.event.inputs.DEVICE_NAME }}/*.zip
         name: ${{ github.event.inputs.DEVICE_NAME }}-${{ github.run_id }}
         tag_name: ${{ github.run_id }}
         body: |
