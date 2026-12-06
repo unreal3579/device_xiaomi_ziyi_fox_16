@@ -10,13 +10,12 @@ Add recovery: true alongside cgroups.recovery.json so logd can find the
 profile DB and does not abort on every start.
 
 ---
- libprocessgroup/profiles/Android.bp | 1 +
+ profiles/Android.bp | 1 +
  1 file changed, 1 insertion(+)
 
-diff --git a/libprocessgroup/profiles/Android.bp b/libprocessgroup/profiles/Android.bp
-index baa4546..4a250e0 100644
---- a/libprocessgroup/profiles/Android.bp
-+++ b/libprocessgroup/profiles/Android.bp
+diff --git a/profiles/Android.bp b/profiles/Android.bp
+--- a/profiles/Android.bp
++++ b/profiles/Android.bp
 @@ -32,6 +32,7 @@ prebuilt_etc {
  prebuilt_etc {
      name: "task_profiles.json",
