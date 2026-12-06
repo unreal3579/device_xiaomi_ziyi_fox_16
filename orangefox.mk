@@ -8,13 +8,13 @@ TW_DEVICE_VERSION := $(FOX_MAINTAINER_PATCH_VERSION)($(FOX_VARIANT))
 FOX_DELETE_AROMAFM := 1
 
 OF_FL_PATH1 := /sys/class/leds/led:torch_0
-#OF_FL_PATH2 := /sys/class/leds/led:switch_2
+OF_FL_PATH2 := /sys/class/leds/led:switch_0
 OF_USE_GREEN_LED := 0
 
 #######
 OF_CLOCK_POS := 1
 OF_HIDE_NOTCH := 1
-OF_STATUS_H := 99
+#OF_STATUS_H := 99
 OF_STATUS_INDENT_LEFT := 48 
 OF_STATUS_INDENT_RIGHT := 48
 # lz4 compression
