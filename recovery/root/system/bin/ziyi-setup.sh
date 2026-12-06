@@ -78,6 +78,13 @@ grep -q " /mnt/vendor/persist " /proc/mounts ||
     mount -t ext4 -o noatime,nosuid,nodev /dev/block/bootdevice/by-name/persist /mnt/vendor/persist ||
     log_msg "cannot mount persist"
 
+# TWRP временно монтирует установленный /vendor; bind под ним ломает umount.
+i=0
+while grep -q ' /vendor ' /proc/mounts && [ "$i" -lt 100 ]; do
+    sleep 0.05
+    i=$((i+1))
+done
+
 # qseecomd грузит trusted-приложения из /vendor/firmware_mnt (образ modem). Рекавери размонтирует
 # его вместе с /vendor, когда отпускает установленный vendor, поэтому при необходимости возвращаем.
 mkdir -p /vendor/firmware_mnt
