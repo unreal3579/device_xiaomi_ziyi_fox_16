@@ -170,3 +170,8 @@ ENABLE_VIRTUAL_AB := true
 # otacert  [YARP-S1] папка security/ с releasekey должна лежать в дереве, иначе сборка упадёт
 PRODUCT_EXTRA_RECOVERY_KEYS += \
     $(DEVICE_PATH)/security/releasekey
+
+# For debugging
+PRODUCT_PACKAGES += \
+    crash_dump \
+    tombstoned
