@@ -45,5 +45,5 @@ on property:twrp.modules.loaded=true
 # USB-настройка (в т.ч. ro.boot.usbcontroller и configfs) — только в init.recovery.usb.rc,
 # раньше этот блок дублировался и выполнялся дважды.
 
-on property:twrp.modules.loaded=true && property:twrp.super.symlinks_created=1
+on property:twrp.modules.loaded=true && property:twrp.super.symlinks_created=true
     start ziyi.setup
