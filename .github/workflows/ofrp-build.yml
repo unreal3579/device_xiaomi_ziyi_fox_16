@@ -114,14 +114,6 @@ jobs:
         git config --global user.name "unreal3579"
         git config --global user.email "unreal3579@bk.ru"
         repo init --depth=1 -u https://gitlab.com/OrangeFox/Manifest.git -b fox_16.0
-        # Обходные пути из piano (fox_16.0):
-        # - libvpx/libwebm рекавери не использует, поэтому не тянем их;
-        # - foxcli master требует libfox_protocol_types, которого нет в fox_16.0,
-        #   поэтому фиксируем известный рабочий коммит.
-        #
-        # Mondrian (SM8450) и sm84xx-common — reference-дерево OrangeFox, не для ziyi (SM7450).
-        # Убираем их из синка: они не нужны сборке и именно mondrian/vendorsetup.sh ломает
-        # `source build/envsetup.sh` под `bash -e`.
         mkdir -p .repo/local_manifests
         cat > .repo/local_manifests/ci-fox.xml <<'XML'
         <manifest>
@@ -129,7 +121,6 @@ jobs:
           <remove-project path="external/libwebm" />
           <remove-project path="device/xiaomi/mondrian" />
           <remove-project path="device/xiaomi/sm84xx-common" />
-          <extend-project name="external/foxcli" revision="288f5579550ebd0d5e6325c1844a65bd3fb42d8c" />
         </manifest>
         XML
       id: pwd
@@ -181,11 +172,12 @@ jobs:
           git clone --depth=1 ${branch:+-b "$branch"} "$url" "$path"
           git -C "$path" log -1 --format='   %h %ad %s' --date=short
         done
-        echo "== где определены defaults, нужные device/.../bootctrl/Android.bp =="
-        for d in bootctrl_hal_defaults 'android.hardware.boot@1.2-impl-qti_defaults'; do
-          echo "-- $d"; grep -rn "name: \"$d\"" --include=Android.bp hardware 2>/dev/null | head -3 || true
-        done
       working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    - name: Fix VINTF manifest type for system recovery
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+      run: |
+        find hardware/qcom-caf/bootctrl vendor/qcom/opensource/healthd-ext -name "*.xml" -exec sed -i 's/type="device"/type="framework"/g' {} +
 
     # Soong-модуль generated_kernel_headers (vendor/twrp/build/soong/Android.bp)
     # вызывает `make -C $(TARGET_KERNEL_SOURCE) headers_install`. У ziyi ядро
