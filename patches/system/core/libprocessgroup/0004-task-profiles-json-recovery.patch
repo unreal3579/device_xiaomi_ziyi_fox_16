@@ -1,19 +1,5 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: unreal3579 <unreal3579@users.noreply.github.com>
-Date: Sun, 6 Dec 2026 00:00:00 +0000
-Subject: [PATCH] libprocessgroup: install task_profiles.json in recovery
-
-task_profiles.json is a TWRP_REQUIRED_MODULE in bootable/recovery (used by
-logd DropPrivs via SetTaskProfiles), but in AOSP 16 the prebuilt_etc module
-is declared without recovery: true, so it never lands in the recovery ramdisk.
-Add recovery: true alongside cgroups.recovery.json so logd can find the
-profile DB and does not abort on every start.
-
----
- profiles/Android.bp | 1 +
- 1 file changed, 1 insertion(+)
-
 diff --git a/profiles/Android.bp b/profiles/Android.bp
+index baa4546..4a250e0 100644
 --- a/profiles/Android.bp
 +++ b/profiles/Android.bp
 @@ -32,6 +32,7 @@ prebuilt_etc {
@@ -22,3 +8,5 @@ diff --git a/profiles/Android.bp b/profiles/Android.bp
      src: "task_profiles.json",
 +    recovery: true,
  }
+ 
+ cc_defaults {
