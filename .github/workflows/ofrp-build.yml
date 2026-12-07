@@ -424,3 +424,18 @@ jobs:
           Target: ${{ github.event.inputs.BUILD_TARGET }}.img
       env:
         GITHUB_TOKEN: ${{ secrets.ZIYI }}
+
+  notify:
+    name: Publish Release to Telegram
+    needs:
+      - build
+    if: needs.build.result == 'success' && github.event.inputs.CHECK_ONLY != 'true'
+    uses: unreal3579/recovery-telegram-publisher/.github/workflows/publish.yml@main
+    with:
+      project: "orangefox"
+      release_tag: ${{ github.run_id }}
+      destination: "production"
+    secrets:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TEST_TELEGRAM_CHAT_ID: ${{ secrets.TEST_TELEGRAM_CHAT_ID }}
+      TEST_TELEGRAM_THREAD_ID: ${{ secrets.TEST_TELEGRAM_THREAD_ID }}
