@@ -1,0 +1,104 @@
+diff --git a/fs_mgr/libsnapshot/snapshot.cpp b/fs_mgr/libsnapshot/snapshot.cpp
+--- a/fs_mgr/libsnapshot/snapshot.cpp
++++ b/fs_mgr/libsnapshot/snapshot.cpp
+@@ -20,5 +20,9 @@
++#include <linux/fs.h>
+ #include <math.h>
+ #include <sys/file.h>
++#include <sys/ioctl.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
+ #include <sys/types.h>
+ #include <sys/unistd.h>
+ #include <sys/xattr.h>
+@@ -2657,6 +2657,90 @@
+     // device itself. This device consists of the real blocks in the super
+     // partition that this logical partition occupies.
+     std::string base_path;
++    const auto slot_suffix = device_->GetSlotSuffix();
++    const auto dm_state = dm_.GetState(params.GetDeviceName());
++    if (device_->IsRecovery() && context == SnapshotContext::Mount &&
++        !live_snapshot_status.has_value() &&
++        (slot_suffix == "_a" || slot_suffix == "_b") &&
++        android::base::EndsWith(params.GetDeviceName(), slot_suffix) &&
++        dm_state != DmDeviceState::INVALID) {
++        const auto matches_existing_mapping = [&]() -> bool {
++            if (dm_state != DmDeviceState::ACTIVE ||
++                params.metadata->block_devices.size() != 1) {
++                return false;
++            }
++
++            struct stat super_stat = {};
++            if (stat(params.block_device.c_str(), &super_stat) != 0 ||
++                !S_ISBLK(super_stat.st_mode)) {
++                return false;
++            }
++
++            const std::string super_dev = std::to_string(major(super_stat.st_rdev)) + ":" +
++                                          std::to_string(minor(super_stat.st_rdev));
++            std::vector<DeviceMapper::TargetInfo> table;
++            if (!dm_.GetTableInfo(params.GetDeviceName(), &table) ||
++                table.size() != params.partition->num_extents) {
++                return false;
++            }
++
++            const auto first = params.partition->first_extent_index;
++            if (first > params.metadata->extents.size() ||
++                table.size() > params.metadata->extents.size() - first) {
++                return false;
++            }
++
++            uint64_t sector = 0;
++            for (size_t i = 0; i < table.size(); ++i) {
++                const auto& extent = params.metadata->extents[first + i];
++                const auto& target = table[i];
++                const auto type = DeviceMapper::GetTargetType(target.spec);
++                if (target.spec.sector_start != sector ||
++                    target.spec.length != extent.num_sectors) {
++                    return false;
++                }
++                if (extent.target_type == LP_TARGET_TYPE_LINEAR) {
++                    const auto expected = super_dev + " " + std::to_string(extent.target_data);
++                    if (extent.target_source != 0 || type != "linear" ||
++                        android::base::Trim(target.data) != expected) {
++                        return false;
++                    }
++                } else if (extent.target_type == LP_TARGET_TYPE_ZERO) {
++                    if (type != "zero" || !android::base::Trim(target.data).empty()) {
++                        return false;
++                    }
++                } else {
++                    return false;
++                }
++                sector += extent.num_sectors;
++            }
++
++            if (!dm_.GetDmDevicePathByName(params.GetDeviceName(), &base_path)) {
++                return false;
++            }
++            unique_fd fd(open(base_path.c_str(), O_RDONLY | O_CLOEXEC));
++            int readonly = 0;
++            if (fd.get() < 0 || ioctl(fd.get(), BLKROGET, &readonly) != 0) {
++                return false;
++            }
++            const bool expected_readonly = !params.force_writable &&
++                    (params.partition->attributes & LP_PARTITION_ATTR_READONLY);
++            return (readonly != 0) == expected_readonly;
++        };
++
++        if (!matches_existing_mapping()) {
++            LOG(ERROR) << "Recovery mapping differs from super metadata: "
++                       << params.GetDeviceName();
++            return false;
++        }
++        LOG(INFO) << "Recovery: reusing verified logical mapping " << params.GetDeviceName()
++                  << " at " << base_path;
++        if (paths) {
++            paths->target_device = base_path;
++        }
++        return true;
++    }
++
+     if (!CreateLogicalPartition(params, &base_path)) {
+         LOG(ERROR) << "Could not create logical partition " << params.GetPartitionName()
+                    << " as device " << params.GetDeviceName();
